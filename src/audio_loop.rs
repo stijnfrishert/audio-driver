@@ -7,10 +7,10 @@ use std::{
     ops::Range,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering},
     },
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 use thiserror::Error;
 
@@ -64,6 +64,81 @@ pub struct QueueCapacities {
     pub errors: usize,
 }
 
+/// How much of its time budget the audio callback used over a span of callbacks.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Load {
+    /// Time spent inside the callback, summed over the span
+    pub busy: Duration,
+
+    /// Audio time those callbacks delivered, summed: each callback's frames ÷ the stream's rate
+    pub budget: Duration,
+
+    /// The highest busy ÷ budget of a single callback in the span; 0 when the span is empty
+    pub peak: f32,
+}
+
+impl Load {
+    /// The share of the budget used across the span, or `None` when no callback ran.
+    ///
+    /// Above 1.0 means the callbacks took longer than the audio they delivered.
+    pub fn average(&self) -> Option<f32> {
+        if self.budget.is_zero() {
+            return None;
+        }
+        Some((self.busy.as_secs_f64() / self.budget.as_secs_f64()) as f32)
+    }
+}
+
+/// The audio callback's load since the last take, shared lock-free with the audio thread.
+///
+/// The writer adds busy before frames and [`take`](Self::take) swaps them in that same order, so a
+/// callback recorded during a take is split across two takes at most, and nothing is lost.
+#[derive(Debug, Default)]
+struct LoadMeter {
+    /// Nanoseconds spent inside the callback
+    busy_nanos: AtomicU64,
+
+    /// Frames the callbacks delivered
+    frames: AtomicU64,
+
+    /// Bits of the highest single-callback busy ÷ budget, an `f32` that is non-negative and finite
+    peak: AtomicU32,
+}
+
+impl LoadMeter {
+    /// Add one callback's busy time and frames at the stream's rate; frames must be non-zero.
+    fn record(&self, busy: Duration, frames: u64, rate: u32) {
+        let ratio = (busy.as_secs_f64() * f64::from(rate) / frames as f64) as f32;
+        debug_assert!(
+            ratio.is_finite() && ratio >= 0.0,
+            "load ratio {ratio} is not a non-negative finite number"
+        );
+
+        self.busy_nanos
+            .fetch_add(busy.as_nanos() as u64, Ordering::Relaxed);
+        self.frames.fetch_add(frames, Ordering::Relaxed);
+        // For non-negative finite floats, ordering their bits as u32 matches ordering the floats
+        self.peak.fetch_max(ratio.to_bits(), Ordering::Relaxed);
+    }
+
+    /// Return the load since the last take, timing its frames at `rate`, and start a new span.
+    ///
+    /// The rate must be non-zero.
+    fn take(&self, rate: u32) -> Load {
+        let busy = self.busy_nanos.swap(0, Ordering::Relaxed);
+        let frames = self.frames.swap(0, Ordering::Relaxed);
+        let peak = self.peak.swap(0, Ordering::Relaxed);
+        // Whole seconds first, so dividing the remainder stays accurate to the nanosecond
+        let whole = frames / u64::from(rate);
+        let rest = frames % u64::from(rate);
+        Load {
+            busy: Duration::from_nanos(busy),
+            budget: Duration::from_secs(whole) + Duration::from_secs(rest) / rate,
+            peak: f32::from_bits(peak),
+        }
+    }
+}
+
 /// State shared between the handle and the update thread
 struct Shared<R>
 where
@@ -106,6 +181,9 @@ struct RunningStream<C> {
 
     /// Producer of the command queue drained by the audio callback
     commands: rtrb::Producer<C>,
+
+    /// The audio callback's load, written by the callback and taken by [`AudioLoopHandle::load`]
+    load: Arc<LoadMeter>,
 }
 
 /// Identifies one run of the loop, from a call to [`AudioLoopHandle::start`] to the stream's stop.
@@ -470,10 +548,11 @@ where
     /// - `run`: The id every batch of this run is delivered with; see [`RunId`]
     ///
     /// # Errors
-    /// Returns an error if already running or if stream creation fails. On backends that check the
-    /// config against the device, CoreAudio among them, one it doesn't support (such as a
-    /// [`BufferSize::Fixed`] size outside its range) fails with [`AudioLoopStartError::BuildStream`]
-    /// of kind [`StreamErrorKind::UnsupportedConfig`].
+    /// Returns an error if the config's sample rate is 0 ([`AudioLoopStartError::ZeroSampleRate`]),
+    /// if already running or if stream creation fails. On backends that check the config against
+    /// the device, CoreAudio among them, one it doesn't support (such as a [`BufferSize::Fixed`]
+    /// size outside its range) fails with [`AudioLoopStartError::BuildStream`] of kind
+    /// [`StreamErrorKind::UnsupportedConfig`].
     ///
     /// [`BufferSize::Fixed`]: crate::device::BufferSize::Fixed
     pub fn start(
@@ -483,6 +562,10 @@ where
         mut runner: R,
         run: RunId,
     ) -> Result<(), AudioLoopStartError> {
+        if config.sample_rate == 0 {
+            return Err(AudioLoopStartError::ZeroSampleRate);
+        }
+
         // Create the queues before taking the lifecycle lock, so a panic over a capacity (from the
         // runner or rtrb) can't poison it
         let (command_sender, mut command_receiver) =
@@ -491,6 +574,7 @@ where
         let (mut error_sender, error_receiver) = RingBuffer::new(self.inner.capacities.errors);
         let dropped_errors = Arc::new(AtomicUsize::new(0));
         let (mut garbage_sender, garbage_receiver) = RingBuffer::new(runner.garbage_capacity());
+        let load = Arc::new(LoadMeter::default());
 
         let shared = &self.inner.shared;
         let mut next_generation = shared.lifecycle.lock().unwrap();
@@ -508,6 +592,8 @@ where
         let error_update_thread = update_thread.clone();
         let error_dropped = Arc::clone(&dropped_errors);
         let channels = config.channels as usize;
+        let sample_rate = config.sample_rate;
+        let callback_load = Arc::clone(&load);
         let cpal_config: cpal::StreamConfig = (&config).into();
         let mut clock = FrameClock::new();
 
@@ -516,6 +602,8 @@ where
             .build_output_stream(
                 cpal_config,
                 move |data: &mut [f32], info: &cpal::OutputCallbackInfo| {
+                    let began = Instant::now();
+
                     // Handle commands queued since the last callback
                     while let Ok(command) = command_receiver.pop() {
                         runner.handle_command(
@@ -541,6 +629,11 @@ where
                     // Wake the update thread to deliver new updates and drop retired values
                     if let Some(ref thread) = update_thread {
                         thread.unpark();
+                    }
+
+                    // A callback without frames has no budget to measure against
+                    if frames > 0 {
+                        callback_load.record(began.elapsed(), frames as u64, sample_rate);
                     }
                 },
                 move |err| {
@@ -593,6 +686,7 @@ where
             generation,
             config,
             commands: command_sender,
+            load,
         });
 
         Ok(())
@@ -665,6 +759,21 @@ where
             Some(running) => running.stream.buffer_size().map_err(BufferSizeError::Query),
             None => Err(BufferSizeError::NotRunning),
         }
+    }
+
+    /// The callback's load since the last call, or `None` if the loop isn't running.
+    ///
+    /// Reading resets the span, for every clone of the handle: two readers split the callbacks
+    /// between them. The time cpal and the OS spend before and after the callback isn't counted.
+    /// A callback that finishes during a read can be split across that read and the next.
+    pub fn load(&self) -> Option<Load> {
+        self.inner
+            .shared
+            .stream
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|s| s.load.take(s.config.sample_rate))
     }
 
     /// Send a command to the runner in the audio loop.
@@ -1003,6 +1112,9 @@ pub enum AudioLoopStartError {
     #[error("Audio loop is already running")]
     AlreadyRunning,
 
+    #[error("Sample rate must be at least 1 Hz")]
+    ZeroSampleRate,
+
     #[error("Failed to build audio stream")]
     BuildStream(#[source] StreamError),
 
@@ -1101,6 +1213,98 @@ mod tests {
             handle.buffer_size(),
             Err(BufferSizeError::NotRunning)
         ));
+    }
+
+    #[test]
+    fn load_needs_a_running_stream() {
+        let handle = AudioLoopHandle::<Silence>::new(QueueCapacities {
+            commands: 1,
+            errors: 1,
+        });
+
+        assert_eq!(handle.load(), None);
+    }
+
+    #[test]
+    fn load_meter_starts_empty() {
+        let load = LoadMeter::default().take(48_000);
+
+        assert_eq!(load.busy, Duration::ZERO);
+        assert_eq!(load.budget, Duration::ZERO);
+        assert_eq!(load.peak, 0.0);
+        assert_eq!(load.average(), None);
+    }
+
+    #[test]
+    fn load_meter_sums_callbacks_and_keeps_the_peak() {
+        // At 1 kHz a frame lasts 1 ms
+        let meter = LoadMeter::default();
+        meter.record(Duration::from_millis(1), 2, 1_000);
+        meter.record(Duration::from_millis(3), 2, 1_000);
+
+        let load = meter.take(1_000);
+        assert_eq!(load.busy, Duration::from_millis(4));
+        assert_eq!(load.budget, Duration::from_millis(4));
+        assert_eq!(load.average(), Some(1.0));
+        assert_eq!(load.peak, 1.5);
+    }
+
+    #[test]
+    fn load_meter_take_resets() {
+        let meter = LoadMeter::default();
+        meter.record(Duration::from_millis(1), 2, 1_000);
+        meter.take(1_000);
+
+        assert_eq!(meter.take(1_000), LoadMeter::default().take(1_000));
+    }
+
+    #[test]
+    fn load_meter_times_frames_at_the_rate() {
+        let meter = LoadMeter::default();
+        meter.record(Duration::from_millis(1), 48_000 + 24_000, 48_000);
+
+        assert_eq!(meter.take(48_000).budget, Duration::from_millis(1_500));
+    }
+
+    #[test]
+    fn load_meter_peak_is_finite_for_a_budget_under_a_nanosecond() {
+        let meter = LoadMeter::default();
+        meter.record(Duration::from_micros(1), 3, u32::MAX);
+
+        assert!(meter.take(u32::MAX).peak.is_finite());
+    }
+
+    #[test]
+    fn load_meter_loses_nothing_to_concurrent_takes() {
+        const CALLBACKS: u64 = 100_000;
+        let meter = Arc::new(LoadMeter::default());
+        let done = Arc::new(AtomicBool::new(false));
+
+        let writer = {
+            let meter = Arc::clone(&meter);
+            let done = Arc::clone(&done);
+            thread::spawn(move || {
+                for _ in 0..CALLBACKS {
+                    meter.record(Duration::from_nanos(3), 5, 1_000);
+                }
+                done.store(true, Ordering::Release);
+            })
+        };
+
+        let (mut busy, mut budget) = (Duration::ZERO, Duration::ZERO);
+        loop {
+            let finished = done.load(Ordering::Acquire);
+            let load = meter.take(1_000);
+            busy += load.busy;
+            budget += load.budget;
+            if finished {
+                break;
+            }
+        }
+        writer.join().unwrap();
+
+        assert_eq!(busy, Duration::from_nanos(3 * CALLBACKS));
+        assert_eq!(budget, Duration::from_millis(5 * CALLBACKS));
     }
 
     #[test]
